@@ -9,10 +9,12 @@ from typing import List, Optional
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.params import Depends
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 from router.src.config import settings
+from router.src.core import traffic_controller
 from router.src.entities import UserRequest
 from router.src.services import RouterOrchestrator
 
@@ -44,6 +46,14 @@ app.add_middleware(
 
 # Initialize orchestrator
 orchestrator = RouterOrchestrator()
+
+
+class AgentLimitUpdate(BaseModel):
+    """Runtime rate-limit update for a single agent URL/id."""
+
+    agent_id: Optional[str] = None
+    max_concurrent: Optional[int] = Field(None, ge=1, le=100)
+    queue_timeout_seconds: Optional[float] = Field(None, ge=0.1, le=300)
 
 
 @app.get("/health")
@@ -124,13 +134,91 @@ async def process_request(
 @app.get("/metrics")
 async def get_metrics():
     """Get router service metrics."""
-    # TODO: Implement metrics collection
-    return {
-        "requests_processed": 0,
-        "active_sessions": 0,
-        "average_response_time": 0.0,
-        "error_rate": 0.0,
+    return await traffic_controller.stats()
+
+
+@app.get("/ops/traffic/stats")
+async def get_traffic_stats():
+    """Get cache and per-agent rate-limit stats."""
+    return await traffic_controller.stats()
+
+
+@app.delete("/ops/cache")
+async def clear_cache():
+    """Clear cached agent responses."""
+    return await traffic_controller.cache.clear()
+
+
+@app.post("/ops/limits/{agent_id:path}")
+async def configure_agent_limit(agent_id: str, update: AgentLimitUpdate):
+    """Update a per-agent concurrency limit and queue timeout at runtime."""
+    return await traffic_controller.rate_limiter.configure(
+        agent_id,
+        max_concurrent=update.max_concurrent,
+        queue_timeout_seconds=update.queue_timeout_seconds,
+    )
+
+
+@app.post("/ops/limits")
+async def configure_agent_limit_from_body(update: AgentLimitUpdate):
+    """Update a per-agent concurrency limit using a JSON body."""
+    if not update.agent_id:
+        raise HTTPException(status_code=400, detail="agent_id is required")
+    return await traffic_controller.rate_limiter.configure(
+        update.agent_id,
+        max_concurrent=update.max_concurrent,
+        queue_timeout_seconds=update.queue_timeout_seconds,
+    )
+
+
+@app.get("/ops/dashboard", response_class=HTMLResponse)
+async def traffic_dashboard():
+    """Minimal live dashboard for hackathon demos."""
+    return """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nasiko Traffic Control</title>
+  <style>
+    body { margin: 0; font-family: Inter, Arial, sans-serif; background: #f6f7f9; color: #17191c; }
+    header { padding: 22px 28px; background: #15171f; color: white; }
+    main { padding: 24px 28px; display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+    section { background: white; border: 1px solid #dddfe5; border-radius: 8px; padding: 18px; }
+    h1 { margin: 0; font-size: 24px; letter-spacing: 0; }
+    h2 { margin: 0 0 12px; font-size: 16px; letter-spacing: 0; }
+    .metric { font-size: 34px; font-weight: 800; line-height: 1.1; }
+    .label { color: #5f6672; font-size: 13px; margin-top: 4px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <header><h1>Nasiko Traffic Control</h1></header>
+  <main>
+    <section><h2>Cache Hit Rate</h2><div id="hitRate" class="metric">0%</div><div class="label">Repeated requests served from cache</div></section>
+    <section><h2>Cached Responses</h2><div id="entries" class="metric">0</div><div class="label">Active TTL entries</div></section>
+    <section><h2>Queue Health</h2><div id="queued" class="metric">0</div><div class="label">Requests currently waiting</div></section>
+    <section><h2>Rejected</h2><div id="rejected" class="metric">0</div><div class="label">Timed out before capacity opened</div></section>
+    <section style="grid-column: 1 / -1;"><h2>Runtime Stats</h2><pre id="raw">{}</pre></section>
+  </main>
+  <script>
+    async function refresh() {
+      const response = await fetch('/ops/traffic/stats');
+      const data = await response.json();
+      const limits = Object.values(data.rate_limits || {});
+      document.getElementById('hitRate').textContent = Math.round((data.cache.hit_rate || 0) * 100) + '%';
+      document.getElementById('entries').textContent = data.cache.entries || 0;
+      document.getElementById('queued').textContent = limits.reduce((sum, item) => sum + (item.queued || 0), 0);
+      document.getElementById('rejected').textContent = limits.reduce((sum, item) => sum + (item.rejected || 0), 0);
+      document.getElementById('raw').textContent = JSON.stringify(data, null, 2);
     }
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>
+"""
 
 
 def _validate_inputs(session_id: str, query: str) -> Optional[str]:

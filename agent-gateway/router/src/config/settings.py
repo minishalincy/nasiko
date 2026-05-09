@@ -40,6 +40,11 @@ class RouterConfig(BaseSettings):
     REQUEST_TIMEOUT: float = 60.0
     MAX_CONCURRENT_REQUESTS: int = 10
 
+    # Traffic-control settings
+    RESPONSE_CACHE_TTL_SECONDS: int = 300
+    AGENT_RATE_LIMIT_DEFAULT_CONCURRENCY: int = 2
+    AGENT_QUEUE_TIMEOUT_SECONDS: float = 15.0
+
     # Server settings
     HOST: str = "0.0.0.0"
     PORT: int = 8000

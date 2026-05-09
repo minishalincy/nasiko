@@ -3,6 +3,7 @@ Router orchestrator service that coordinates all router operations.
 """
 
 import logging
+import time
 from collections.abc import AsyncGenerator
 from typing import List, Tuple, Dict, Any, Optional
 
@@ -14,6 +15,8 @@ from router.src.core import (
     AgentClient,
     AgentClientError,
     SessionHistoryService,
+    RateLimitExceeded,
+    traffic_controller,
 )
 from router.src.entities import UserRequest, RouterResponse, RouterOutput
 from router.src.core.routing_engine import router
@@ -194,16 +197,41 @@ class RouterOrchestrator:
                 "Sending user's query to agent...", "", False, agent_url
             )
 
-            # Send request to agent
-            agent_data = await self.agent_client.send_request(
-                agent_url, request, files, token
-            )
+            cache_key = traffic_controller.cache_key(request, files, agent_url)
+            cached_response = await traffic_controller.cache.get(cache_key)
+            if cached_response is not None:
+                logger.info(f"Cache hit for agent request: {agent_url}")
+                yield self._router_response(
+                    f"[cache hit] {cached_response}", "", False, agent_url
+                )
+                return
 
-            # Extract response content
-            agent_response = self.agent_client.extract_response_content(agent_data)
+            start_time = time.perf_counter()
+            async with traffic_controller.rate_limiter.acquire(agent_url) as wait_ms:
+                if wait_ms > 1:
+                    yield self._router_response(
+                        f"Queued for {wait_ms:.0f}ms before agent capacity opened...",
+                        "",
+                        True,
+                        agent_url,
+                    )
+
+                # Send request to agent
+                agent_data = await self.agent_client.send_request(
+                    agent_url, request, files, token
+                )
+
+                # Extract response content
+                agent_response = self.agent_client.extract_response_content(agent_data)
+
+            latency_ms = (time.perf_counter() - start_time) * 1000
+            await traffic_controller.cache.set(cache_key, agent_response, latency_ms)
 
             logger.info("Successfully received response from agent")
             yield self._router_response(agent_response, "", False, agent_url)
+
+        except RateLimitExceeded as e:
+            yield self._router_response(str(e), "", False, agent_url)
 
         except AgentClientError as e:
             yield self._router_response(str(e), "", False, agent_url)
@@ -266,6 +294,7 @@ class RouterOrchestrator:
 
             # Check agent client
             health_status["components"]["agent_client"] = "healthy"
+            health_status["components"]["traffic_control"] = "healthy"
 
         except Exception as e:
             health_status["router"] = "unhealthy"
